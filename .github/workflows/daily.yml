@@ -36,8 +36,24 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      # Send real emails only when asked to AND SMTP is configured.
+      # Otherwise fall back to a dry run so the run still succeeds and
+      # shows its output instead of failing with "SMTP not configured".
+      - name: Decide mode
+        id: mode
+        env:
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+        run: |
+          if [ "$INPUT_DRY_RUN" = "true" ] || [ -z "$SMTP_HOST" ]; then
+            echo "dry_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "dry_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Run digest
         env:
+          DRY_RUN: ${{ steps.mode.outputs.dry_run }}
           SUBSCRIBERS_CSV_URL: ${{ secrets.SUBSCRIBERS_CSV_URL }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
@@ -52,14 +68,81 @@ jobs:
           OLLAMA_HOST: ${{ secrets.OLLAMA_HOST }}
           OLLAMA_MODEL: ${{ secrets.OLLAMA_MODEL }}
         run: |
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
-            python -m research_agent.pipeline --dry-run
+          set -o pipefail
+          if [ "$DRY_RUN" = "true" ]; then
+            python -m research_agent.pipeline --dry-run 2>&1 | tee digest.log
           else
-            python -m research_agent.pipeline
+            python -m research_agent.pipeline 2>&1 | tee digest.log
           fi
 
+      # Show the results on the run's Summary page (runs even if the digest failed).
+      - name: Publish results to run summary
+        if: ${{ always() }}
+        env:
+          DRY_RUN: ${{ steps.mode.outputs.dry_run }}
+        run: |
+          python - <<'PY'
+          import glob, os
+          from html.parser import HTMLParser
+
+          class Text(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.out, self.skip, self.href = [], 0, None
+              def handle_starttag(self, tag, attrs):
+                  if tag in ("style", "script", "head"):
+                      self.skip += 1
+                  elif tag in ("p", "div", "br", "tr", "li", "h1", "h2", "h3"):
+                      self.out.append(chr(10))
+                  elif tag == "a":
+                      self.href = dict(attrs).get("href")
+                      if self.href and not self.skip:
+                          self.out.append("[")
+              def handle_endtag(self, tag):
+                  if tag in ("style", "script", "head"):
+                      self.skip -= 1
+                  elif tag in ("p", "div", "tr", "li", "h1", "h2", "h3"):
+                      self.out.append(chr(10))
+                  elif tag == "a" and self.href and not self.skip:
+                      self.out.append("](" + self.href + ")")
+                      self.href = None
+              def handle_data(self, data):
+                  if not self.skip and data.strip():
+                      self.out.append(" ".join(data.split()) + " ")
+
+          nl = chr(10)
+          dry = os.environ.get("DRY_RUN") == "true"
+          lines = ["## Daily research digest", ""]
+          lines.append("Mode: **dry run (no emails sent)**" if dry else "Mode: **live (emails sent)**")
+          lines.append("")
+
+          for path in sorted(glob.glob("preview/*.html")):
+              parser = Text()
+              with open(path, encoding="utf-8", errors="replace") as fh:
+                  parser.feed(fh.read())
+              body = "".join(parser.out)
+              body = nl.join(l.strip() for l in body.splitlines() if l.strip())
+              lines += ["### " + os.path.basename(path), "", body[:20000], ""]
+
+          if os.path.exists("digest.log"):
+              with open("digest.log", encoding="utf-8", errors="replace") as fh:
+                  log = fh.read()
+              lines += ["<details><summary>Pipeline log</summary>", "", "~~~", log[-20000:], "~~~", "", "</details>"]
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write(nl.join(lines) + nl)
+          PY
+
+      - name: Upload HTML previews
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-preview
+          path: preview/
+          if-no-files-found: ignore
+
       - name: Commit updated dedup cache
-        if: ${{ inputs.dry_run != true }}
+        if: ${{ steps.mode.outputs.dry_run != 'true' }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
